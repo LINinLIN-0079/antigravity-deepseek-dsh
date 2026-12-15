@@ -1,0 +1,92 @@
+<p align="center">
+  <img src="assets/logo.svg" alt="DeepSeek Harness Subagent for Antigravity" width="128" height="128" />
+</p>
+
+<h1 align="center">antigravity-deepseek-dsh</h1>
+
+<p align="center">
+  <strong>Use your local DeepSeek Harness (DSH) as a first-class subagent inside Google Antigravity.</strong><br/>
+  将本机已配置的 <strong>DeepSeek Harness (DSH)</strong> 接入 Google Antigravity，把 DeepSeek-V4.1-Flash / DeepSeek-V4-Pro 作为原生子 Agent 编排调用。
+</p>
+
+---
+
+## Features / 核心特性
+
+- **Zero external dependencies / 零外部依赖**：Pure Node.js (`>= 20`) MCP stdio server — clone and run with no `npm install`.
+- **Cross-platform auto-detection / 跨平台自动探测**：Automatically discovers local DSH on **Windows, macOS, and Linux** — whether installed via global CLI (`npm i -g @deepseek-ai/dsh`) or **DeepSeek Harness Desktop** (including custom install drives via Windows Registry).
+- **Reuses your existing DSH login / 原生复用本机登录态**：Works seamlessly with `~/.dsh/.credentials.yaml` (`deepseek-account`) or `DEEPSEEK_API_KEY` (`deepseek-official`) without mutating any of your existing `~/.dsh/profiles/*` configs.
+- **Sync, async & parallel fan-out / 同步、异步与并行子 Agent**：
+  - `dsh_delegate` — synchronous/hybrid delegation (defaults to 90s wait, auto-detaches into background job on long tasks so it never hits MCP 180s RPC timeouts).
+  - `dsh_spawn` + `dsh_job_status` + `dsh_list_jobs` + `dsh_cancel_job` — launch multiple DeepSeek subagents in parallel, poll live tool progress, or cancel cleanly.
+  - `dsh_info` — inspect local DSH version, auto-detected path, auth status, and models.
+- **Multi-turn session resume & KV cache reuse / 多轮续聊与 KV Cache 复用**：Pass `session_id` back to continue a subagent conversation with cached prompt prefix.
+- **Models / 支持模型**：
+  - `deepseek-flash` (default) — **DeepSeek-V4.1-Flash** (1M context, native image reading via `read` tool)
+  - `deepseek-v4-pro` — **DeepSeek-V4-Pro** (1M context, stronger complex reasoning & coding)
+
+## Prerequisites / 前置要求
+
+1. **Node.js `>= 20`** available as `node` on your `PATH`.
+2. **DeepSeek Harness (DSH)** installed locally via either:
+   - **DeepSeek Harness Desktop** (signed into your DeepSeek account), or
+   - **DSH CLI**: `npm install -g @deepseek-ai/dsh` (signed in or with `DEEPSEEK_API_KEY` set).
+
+## Installation / 安装方式
+
+### Option 1: Antigravity CLI
+
+```bash
+agy plugin install https://github.com/LINinLIN-0079/antigravity-deepseek-dsh
+```
+
+### Option 2: Manual Global Install (Antigravity App / IDE / CLI)
+
+Clone into your global Antigravity plugins folder (`~/.gemini/config/plugins/`):
+
+```bash
+# macOS / Linux
+git clone https://github.com/LINinLIN-0079/antigravity-deepseek-dsh.git ~/.gemini/config/plugins/deepseek-dsh
+
+# Windows (PowerShell)
+git clone https://github.com/LINinLIN-0079/antigravity-deepseek-dsh.git "$env:USERPROFILE\.gemini\config\plugins\deepseek-dsh"
+```
+
+Start a new Antigravity conversation (or refresh plugins/MCP servers) — the plugin activates automatically.
+
+## Included Components / 插件结构
+
+| Component | Path | Role |
+| :--- | :--- | :--- |
+| Manifest | `plugin.json` | Antigravity plugin metadata & starter prompts |
+| Logo | `assets/logo.svg` | Minimalist Gemini × DeepSeek vector emblem |
+| MCP Server | `mcp_config.json` + `scripts/dsh-mcp-server.mjs` | Exposes `deepseek-dsh_subagent` (`dsh_delegate`, `dsh_spawn`, `dsh_job_status`, `dsh_list_jobs`, `dsh_cancel_job`, `dsh_info`) |
+| Auto-Detector | `scripts/dsh-detect.mjs` | Cross-platform DSH runtime, auth & shell discovery |
+| CLI Helper | `scripts/dsh-cli.mjs` | Portable CLI wrapper (`node scripts/dsh-cli.mjs --version`) |
+| Skill | `skills/deepseek-subagent/SKILL.md` | Best-practice delegation workflow for Antigravity |
+| Rule | `rules/AGENTS.md` | Lean always-on prompt so Antigravity knows when to delegate |
+
+## Optional Environment Overrides / 可选环境变量
+
+Auto-detection works out of the box for standard installations. If your DSH lives in a non-standard location, you may set:
+
+| Variable | Purpose |
+| :--- | :--- |
+| `DSH_CMD` | Explicit path to a `dsh` CLI executable |
+| `DSH_EXE` | Explicit path to the DeepSeek Harness Desktop Electron executable |
+| `DSH_BIN` | Explicit path to `lib/bin.js` inside `app.asar` (auto-derived from `DSH_EXE` when omitted) |
+| `DSH_HOME` | Custom DSH config directory (defaults to `~/.dsh`) |
+| `DSH_DEFAULT_MODEL` | Default model ID (defaults to `deepseek-flash`) |
+| `DSH_DEFAULT_PROVIDER` | Force `deepseek-account` or `deepseek-official` (auto-detected when omitted) |
+| `DSH_DEFAULT_REASONING_EFFORT` | Default effort: `off` \| `low` \| `high` \| `max` (defaults to `high`) |
+| `DSH_PWSH_PATH` | (Windows) Explicit PowerShell 7 `pwsh.exe` path |
+
+## Platform Notes / 平台说明
+
+- **Non-invasive overlays**: Each subagent invocation writes a short-lived temporary `--patch` YAML overlay in `os.tmpdir()` and deletes it immediately on exit, leaving your `~/.dsh/profiles/*` untouched.
+- **Windows permission modes**: On Windows, DSH's ACL sandbox may fail when spawning `pwsh.exe` (`0xC0000142`) under `read-only` or `workspace-write`, while built-in `read`/`write`/`edit`/`glob`/`grep`/`web_search`/`web_fetch` tools work normally. Pass `permission_mode: "danger-full-access"` when a Windows subagent needs to run PowerShell commands (builds, tests, `git`).
+- **Reasoning effort tips**: `deepseek-flash` with `reasoning_effort: "high"` thinks deeply and is great for complex reviews or architecture; use `reasoning_effort: "low"` for fast, snappy iterations and targeted fixes.
+
+## License
+
+[MIT](LICENSE)

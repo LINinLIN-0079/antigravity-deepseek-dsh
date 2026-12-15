@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "subagent": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/dsh-mcp-server.mjs"
+      ]
+    }
+  }
+}

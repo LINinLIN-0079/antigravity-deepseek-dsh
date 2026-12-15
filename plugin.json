@@ -1,0 +1,26 @@
+{
+  "name": "deepseek-dsh",
+  "displayName": "DeepSeek Harness Subagent",
+  "description": "Use local DeepSeek Harness (DSH) as a subagent powered by DeepSeek-V4.1-Flash and DeepSeek-V4-Pro, with sync/async delegation, parallel fan-out, and session resume.",
+  "version": "1.0.0",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "LINinLIN-0079",
+    "url": "https://github.com/LINinLIN-0079"
+  },
+  "homepage": "https://github.com/LINinLIN-0079/antigravity-deepseek-dsh",
+  "repository": "https://github.com/LINinLIN-0079/antigravity-deepseek-dsh",
+  "license": "MIT",
+  "keywords": [
+    "deepseek",
+    "dsh",
+    "deepseek-harness",
+    "subagent",
+    "mcp"
+  ],
+  "suggestedPrompts": [
+    "Delegate a codebase review to the DeepSeek subagent",
+    "Run two DeepSeek subagents in parallel to compare two implementation designs",
+    "Check local DSH subagent status and available DeepSeek models"
+  ]
+}
