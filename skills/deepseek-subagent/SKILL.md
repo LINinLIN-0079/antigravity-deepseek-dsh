@@ -3,10 +3,11 @@ name: deepseek-subagent
 description: >-
   Delegate coding, research, code review, 1M-context analysis, or parallel subtasks
   to DeepSeek-V4.1-Flash (deepseek-flash) or DeepSeek-V4-Pro (deepseek-v4-pro)
-  running through a locally configured DeepSeek Harness (DSH) installation. Use
-  whenever the user asks to use DeepSeek / DSH as a subagent, wants a second
-  model's review, or benefits from offloading heavy or parallel agentic work to
-  DeepSeek.
+  running through a locally configured DeepSeek Harness (DSH) installation. Supports
+  multi-agent fan-out via `dsh_spawn` + `dsh_wait` and isolated Git worktrees via
+  `worktree: true`. Use whenever the user asks to use DeepSeek / DSH as a subagent,
+  wants a second model's review, or benefits from offloading heavy or parallel
+  agentic work to DeepSeek.
 ---
 
 # DeepSeek Subagent (via Local DSH)
@@ -23,12 +24,15 @@ Authentication is auto-detected from `$DSH_HOME/.credentials.yaml`
 
 | Tool | When to use |
 | :--- | :--- |
-| `dsh_delegate` | Default single subagent task. Waits synchronously (default 90s, max 150s — safely under MCP 180s RPC timeout) and returns the full answer + `sessionId` + usage + tool trace. If still running past `wait_seconds`, detaches and returns `jobId`. |
-| `dsh_spawn` | Parallel fan-out: start 2+ DeepSeek subagents concurrently without blocking, then collect results with `dsh_job_status`. |
-| `dsh_job_status` | Poll or wait (`wait_seconds: 60..120`, max `150`) for a background `jobId` and inspect recent tool calls / progress. |
-| `dsh_list_jobs` | List active and recent DeepSeek subagent jobs in this session. |
+| `dsh_delegate` | Default single subagent task. Waits synchronously (default 90s, max 150s — safely under MCP 180s RPC timeout) and returns the full answer + `sessionId` + usage + tool trace (+ worktree summary if `worktree: true`). If still running past `wait_seconds`, detaches and returns `jobId`. |
+| `dsh_spawn` | Parallel fan-out: start 2+ DeepSeek subagents concurrently without blocking. Pass `worktree: true` when multiple subagents edit code in the same Git repo simultaneously. |
+| `dsh_wait` | Collect multiple concurrent `job_ids` in ONE call. Supports `mode: "all"` (wait for every job) and `mode: "any"` (wake as soon as the first finishes), with `wait_seconds` up to 150s. |
+| `dsh_job_status` | Poll or wait (`wait_seconds: 0..150`) for a single `jobId` and inspect recent tool calls / progress. |
+| `dsh_worktree_diff` | Inspect the full unified Git diff (committed + uncommitted + untracked new files) of a `worktree: true` job before merging or applying. |
+| `dsh_worktree_cleanup` | Remove a finished job's isolated Git worktree and (by default) its temporary branch after you finish reviewing/merging it. |
+| `dsh_list_jobs` | List active, finished, and uncleaned-worktree DeepSeek subagent jobs in this session. |
 | `dsh_cancel_job` | Terminate a running DeepSeek subagent job cleanly. |
-| `dsh_info` | Check local DSH auto-detection, version, health, auth status, and available models. |
+| `dsh_info` | Check local DSH auto-detection, version, health, auth status, active worktrees, and available models. |
 
 ## Choosing Model, Reasoning Effort, and Permission Mode
 
@@ -45,19 +49,29 @@ Authentication is auto-detected from `$DSH_HOME/.credentials.yaml`
    - `workspace-write`: Safe for file edits inside `cwd` (and sandboxed `bash` on macOS/Linux). On **Windows**, DSH's ACL sandbox may reject `pwsh` (`0xC0000142`) under `read-only` and `workspace-write` while built-in `read`/`write`/`edit`/`glob`/`grep` tools work normally.
    - `danger-full-access`: Use on Windows when the subagent needs PowerShell (`pwsh`) command execution (tests, builds, linters, `git`), or whenever unrestricted local command execution is explicitly required.
 
+## Parallel Multi-Agent Workflows
+
+### Pattern A: Parallel Read-Only Review / Research Fan-Out
+1. Call `dsh_spawn` multiple times in one turn with `permission_mode: "read-only"` (e.g., security reviewer + performance reviewer + architecture reviewer).
+2. Call `dsh_wait` once with `job_ids: [id1, id2, id3]`, `mode: "all"`, `wait_seconds: 120`.
+3. Synthesize findings and verify key claims against primary files.
+
+### Pattern B: Parallel Coding with Isolated Git Worktrees (`worktree: true`)
+1. Call `dsh_spawn` for each independent coding task or competing implementation approach with:
+   - `cwd`: target Git repo root (or subdirectory — prefix is preserved inside the worktree!)
+   - `worktree: true` (and optional `worktree_base: "HEAD"` / `worktree_branch`)
+   - `permission_mode: "workspace-write"` (or `"danger-full-access"` on Windows if the subagent must run tests via `pwsh`)
+2. Call `dsh_wait` with `job_ids: [jobA, jobB]`, `mode: "all"` (or `mode: "any"` to start reviewing the fastest finisher immediately!).
+3. Review each job's `worktree.changedFiles` / `worktree.diffStat`, then call `dsh_worktree_diff(job_id)` to inspect the exact unified diff.
+4. If a worktree subagent needs a follow-up revision, call `dsh_delegate` with `cwd: result.cwd` (the worktree path), `session_id: result.sessionId`, and `worktree: false` (reuses KV cache inside the same worktree!).
+5. Integrate accepted edits (apply diff, copy files, or merge/cherry-pick `worktree.branch`), run your own final verification, and clean up every finished worktree via `dsh_worktree_cleanup(job_id)`.
+
 ## Delegation Best Practices
 
 1. **Always pass `cwd`** pointing to the target workspace/project root so DSH's file tools resolve paths cleanly.
-2. **Write a crisp, self-contained brief**:
-   - State the concrete goal, target file paths, scope boundaries (what NOT to touch), and required output format (e.g. changed files, exact commands run, findings with line numbers).
-   - On Windows with `read-only` or `workspace-write`, tell the subagent to use built-in `read`/`glob`/`grep`/`edit`/`write` tools rather than `pwsh`.
-3. **Reuse `session_id` for follow-ups**:
-   - Pass the returned `sessionId` (with the same `cwd`) when sending revision instructions or follow-up questions to the same DeepSeek subagent — DSH reuses prompt KV cache automatically.
-4. **Parallel Fan-Out Pattern**:
-   - Call `dsh_spawn` for each independent subtask (e.g. security review vs performance review, or independent modules).
-   - Then call `dsh_job_status` with `wait_seconds: 90` to gather each completed result, and synthesize or verify the outputs before reporting to the user.
-5. **Verify before trusting**:
-   - Inspect diffs, run final verification checks, or visually inspect UI outputs before finishing.
+2. **Write a crisp, self-contained brief**: state the concrete goal, target file paths, scope boundaries, and required output format. On Windows with `read-only` or `workspace-write`, tell the subagent to use built-in `read`/`glob`/`grep`/`edit`/`write` tools rather than `pwsh`.
+3. **Reuse `session_id` for follow-ups**: pass the returned `sessionId` with the same `cwd` to keep conversation history and hit DeepSeek prompt KV cache.
+4. **Verify before trusting**: inspect diffs, run final syntax/test checks, or visually inspect UI outputs before finishing.
 
 ## CLI Fallback (If MCP Server Is Not Connected)
 

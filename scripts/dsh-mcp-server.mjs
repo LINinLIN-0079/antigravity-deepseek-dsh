@@ -3,6 +3,10 @@
  * Zero-dependency MCP (Model Context Protocol) stdio server wrapping local
  * DeepSeek Harness (DSH) as a reusable subagent runner for Antigravity.
  *
+ * v1.1.0: Multi-agent concurrency upgrades:
+ *   - `dsh_wait` (wait_all / wait_any across parallel subagent jobs)
+ *   - Isolated Git worktrees (`worktree: true`) + `dsh_worktree_diff` + `dsh_worktree_cleanup`
+ *
  * Transport: newline-delimited JSON-RPC 2.0 over stdin/stdout.
  * Diagnostics: stderr only (never write non-protocol output to stdout).
  */
@@ -22,8 +26,16 @@ import {
   resolveDshHome,
 } from './dsh-detect.mjs';
 
+import {
+  cleanupJobWorktree,
+  createJobWorktree,
+  getJobWorktreeDiff,
+  inspectJobWorktree,
+  resolveWorktreeBaseDir,
+} from './dsh-worktree.mjs';
+
 const SERVER_NAME = 'deepseek-dsh';
-const SERVER_VERSION = '1.0.0';
+const SERVER_VERSION = '1.1.0';
 const DEFAULT_PROTOCOL_VERSION = '2025-03-26';
 
 const DEFAULT_MODEL = process.env.DSH_DEFAULT_MODEL || 'deepseek-flash';
@@ -37,6 +49,8 @@ const MAX_DURATION_SECONDS = 3600;
 const MAX_RETAINED_JOBS = 100;
 const MAX_RECENT_EVENTS = 60;
 const MAX_PREVIEW_CHARS = 1200;
+const DEFAULT_DIFF_MAX_CHARS = 32000;
+const MAX_DIFF_CHARS = 120000;
 
 const VALID_PROVIDERS = new Set(['deepseek-account', 'deepseek-official']);
 const VALID_REASONING_EFFORTS = new Set(['off', 'low', 'high', 'max']);
@@ -46,6 +60,7 @@ const VALID_PERMISSION_MODES = new Set([
   'danger-full-access',
 ]);
 const VALID_APPROVAL_POLICIES = new Set(['never', 'ask']);
+const VALID_WAIT_MODES = new Set(['all', 'any']);
 
 /** @type {Map<string, any>} */
 const jobs = new Map();
@@ -181,11 +196,15 @@ function killProcessTree(child) {
 
 function pruneOldJobs() {
   if (jobs.size <= MAX_RETAINED_JOBS) return;
-  const finished = [...jobs.values()]
-    .filter((j) => j.status !== 'running')
+  const prunable = [...jobs.values()]
+    .filter(
+      (j) =>
+        j.status !== 'running' &&
+        (!j.worktree || j.worktree.cleanedUp)
+    )
     .sort((a, b) => (a.endedAt || 0) - (b.endedAt || 0));
-  while (jobs.size > MAX_RETAINED_JOBS && finished.length > 0) {
-    const oldest = finished.shift();
+  while (jobs.size > MAX_RETAINED_JOBS && prunable.length > 0) {
+    const oldest = prunable.shift();
     jobs.delete(oldest.jobId);
   }
 }
@@ -261,6 +280,22 @@ function validateTaskOptions(args = {}) {
       ? args.session_id
       : undefined;
 
+  const worktree = Boolean(args.worktree);
+  const worktreeBase =
+    typeof args.worktree_base === 'string' && args.worktree_base.trim()
+      ? args.worktree_base.trim()
+      : 'HEAD';
+  const worktreeBranch =
+    typeof args.worktree_branch === 'string' && args.worktree_branch.trim()
+      ? args.worktree_branch.trim()
+      : undefined;
+
+  if (worktree && sessionId) {
+    throw new Error(
+      'Cannot combine `worktree: true` with `session_id`. To send a follow-up to an existing worktree session, pass its `cwd` (worktree path) and `session_id` with `worktree: false`.'
+    );
+  }
+
   const addDirs = [];
   if (Array.isArray(args.add_dirs)) {
     for (const dir of args.add_dirs) {
@@ -297,6 +332,9 @@ function validateTaskOptions(args = {}) {
     permissionMode,
     approvalPolicy,
     sessionId,
+    worktree,
+    worktreeBase,
+    worktreeBranch,
     addDirs,
     persona,
     maxDurationSeconds,
@@ -321,16 +359,40 @@ function startDshJob(opts) {
   pruneOldJobs();
 
   const jobId = `dsh-${randomBytes(4).toString('hex')}`;
+
+  let worktreeMeta = null;
+  let effectiveCwd = opts.cwd;
+  if (opts.worktree) {
+    worktreeMeta = createJobWorktree({
+      cwd: opts.cwd,
+      jobId,
+      baseRef: opts.worktreeBase,
+      branchName: opts.worktreeBranch,
+    });
+    effectiveCwd = worktreeMeta.effectiveCwd;
+  }
+
   const patchPath = path.join(os.tmpdir(), `dsh-subagent-${jobId}.yml`);
-  const pwshPath = detectWindowsPwsh();
-  const patchYaml = buildPatchYaml({
-    provider: opts.provider,
-    model: opts.model,
-    reasoningEffort: opts.reasoningEffort,
-    persona: opts.persona,
-    pwshPath,
-  });
-  fs.writeFileSync(patchPath, patchYaml, 'utf8');
+  try {
+    const pwshPath = detectWindowsPwsh();
+    const patchYaml = buildPatchYaml({
+      provider: opts.provider,
+      model: opts.model,
+      reasoningEffort: opts.reasoningEffort,
+      persona: opts.persona,
+      pwshPath,
+    });
+    fs.writeFileSync(patchPath, patchYaml, 'utf8');
+  } catch (err) {
+    if (worktreeMeta) {
+      try {
+        cleanupJobWorktree(worktreeMeta, { deleteBranch: true, force: true });
+      } catch {
+        // ignore rollback failure
+      }
+    }
+    throw err;
+  }
 
   const dshArgs = [
     ...runtime.baseArgs,
@@ -360,7 +422,9 @@ function startDshJob(opts) {
     jobId,
     status: 'running',
     sessionId: opts.sessionId || null,
-    cwd: opts.cwd,
+    cwd: effectiveCwd,
+    originalCwd: opts.cwd,
+    worktree: worktreeMeta,
     provider: opts.provider,
     model: opts.model,
     reasoningEffort: opts.reasoningEffort,
@@ -394,17 +458,31 @@ function startDshJob(opts) {
     donePromise,
   };
 
-  const child = spawn(runtime.command, dshArgs, {
-    cwd: opts.cwd,
-    env: {
-      ...process.env,
-      ...runtime.env,
-      DSH_HOME: opts.dshHome,
-    },
-    stdio: ['pipe', 'pipe', 'pipe'],
-    windowsHide: true,
-    shell: runtime.shell,
-  });
+  let child;
+  try {
+    child = spawn(runtime.command, dshArgs, {
+      cwd: effectiveCwd,
+      env: {
+        ...process.env,
+        ...runtime.env,
+        DSH_HOME: opts.dshHome,
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+      shell: runtime.shell,
+    });
+  } catch (err) {
+    safeUnlink(patchPath);
+    if (worktreeMeta) {
+      try {
+        cleanupJobWorktree(worktreeMeta, { deleteBranch: true, force: true });
+      } catch {
+        // ignore rollback failure
+      }
+    }
+    throw err;
+  }
+
   job.child = child;
   jobs.set(jobId, job);
 
@@ -586,11 +664,50 @@ async function waitForJob(job, waitSeconds) {
   if (job.status !== 'running' || waitSeconds <= 0) {
     return job;
   }
-  await Promise.race([
-    job.donePromise,
-    new Promise((resolve) => setTimeout(resolve, waitSeconds * 1000)),
-  ]);
+  let timer;
+  try {
+    await Promise.race([
+      job.donePromise,
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, waitSeconds * 1000);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
   return job;
+}
+
+async function waitForMultipleJobs(jobList, { mode = 'all', waitSeconds = DEFAULT_WAIT_SECONDS }) {
+  const running = jobList.filter((j) => j.status === 'running');
+  if (running.length === 0 || waitSeconds <= 0) {
+    return;
+  }
+  if (mode === 'any' && running.length < jobList.length) {
+    // At least one requested job is already finished.
+    return;
+  }
+
+  let timer;
+  const timeoutPromise = new Promise((resolve) => {
+    timer = setTimeout(resolve, waitSeconds * 1000);
+  });
+
+  try {
+    if (mode === 'any') {
+      await Promise.race([
+        ...running.map((j) => j.donePromise),
+        timeoutPromise,
+      ]);
+    } else {
+      await Promise.race([
+        Promise.all(running.map((j) => j.donePromise)),
+        timeoutPromise,
+      ]);
+    }
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 function serializeJob(job, { includeEvents = false, includeThinking = false } = {}) {
@@ -617,13 +734,17 @@ function serializeJob(job, { includeEvents = false, includeThinking = false } = 
     })),
   };
 
+  if (job.worktree) {
+    res.worktree = inspectJobWorktree(job.worktree);
+  }
+
   if (job.status === 'completed') {
     res.answer = job.finalText ?? job.partialText ?? '';
     res.reason = job.finalReason;
   } else if (job.status === 'running') {
     res.partialText = truncateText(job.partialText, 2000);
     res.note =
-      'Subagent is still running in the background. Call `dsh_job_status` with this `jobId` (and optional `wait_seconds`) to inspect or wait for completion, or `dsh_cancel_job` to stop it.';
+      'Subagent is still running in the background. Call `dsh_job_status` or `dsh_wait` with this `jobId` (and optional `wait_seconds`) to wait for completion, or `dsh_cancel_job` to stop it.';
   } else {
     res.error = job.error;
     res.exitCode = job.exitCode;
@@ -641,15 +762,38 @@ function serializeJob(job, { includeEvents = false, includeThinking = false } = 
   }
   if (includeEvents) {
     res.recentEvents = job.recentEvents;
+    if (job.stderrLines.length > 0 && !res.stderrTail) {
+      res.stderrTail = job.stderrLines.slice(-10);
+    }
   }
   return res;
 }
+
+const WORKTREE_SCHEMA_PROPS = {
+  worktree: {
+    type: 'boolean',
+    default: false,
+    description:
+      'If true, creates an isolated Git worktree and branch (outside the repo) from `cwd` so multiple subagents can edit code concurrently without conflicts. Review diffs via `dsh_worktree_diff` and clean up via `dsh_worktree_cleanup`.',
+  },
+  worktree_base: {
+    type: 'string',
+    default: 'HEAD',
+    description:
+      'Optional Git commit/branch/tag to base the isolated worktree on (default "HEAD"). Only used when `worktree: true`.',
+  },
+  worktree_branch: {
+    type: 'string',
+    description:
+      'Optional custom Git branch name for the worktree (defaults to `dsh-wt/<jobId>`). Only used when `worktree: true`.',
+  },
+};
 
 const TOOLS = [
   {
     name: 'dsh_delegate',
     description:
-      'Delegate a task to a DeepSeek subagent powered by local DeepSeek Harness (DSH). Defaults to `deepseek-flash` (DeepSeek-V4.1-Flash, 1M context, native vision via `read` tool) and auto-detects local `deepseek-account` login or `DEEPSEEK_API_KEY`. Waits up to `wait_seconds` (default 90s, max 150s — safely under MCP 180s RPC timeout) for completion; if still running, keeps it alive in the background and returns a `jobId` for `dsh_job_status`. Supports multi-turn resume via `session_id` (with KV cache reuse). Note on Windows: `read-only` supports `read`/`glob`/`grep`/`web_search`/`web_fetch`; `workspace-write` adds `write`/`edit`; use `danger-full-access` on Windows when PowerShell (`pwsh`) command execution is required.',
+      'Delegate a task to a DeepSeek subagent powered by local DeepSeek Harness (DSH). Defaults to `deepseek-flash` (DeepSeek-V4.1-Flash, 1M context, native vision via `read` tool) and auto-detects local `deepseek-account` login or `DEEPSEEK_API_KEY`. Waits up to `wait_seconds` (default 90s, max 150s — safely under MCP 180s RPC timeout) for completion; if still running, keeps it alive in the background and returns a `jobId` for `dsh_job_status` / `dsh_wait`. Set `worktree: true` to isolate code edits in a dedicated Git worktree. Supports multi-turn resume via `session_id` (with KV cache reuse). Note on Windows: `read-only` supports `read`/`glob`/`grep`/`web_search`/`web_fetch`; `workspace-write` adds `write`/`edit`; use `danger-full-access` on Windows when PowerShell (`pwsh`) command execution is required.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -695,6 +839,7 @@ const TOOLS = [
           description:
             'Optional DSH session ID (from a previous `dsh_delegate` or `dsh_spawn` result) to continue the same conversation in the same `cwd` with KV cache reuse.',
         },
+        ...WORKTREE_SCHEMA_PROPS,
         add_dirs: {
           type: 'array',
           items: { type: 'string' },
@@ -745,7 +890,7 @@ const TOOLS = [
   {
     name: 'dsh_spawn',
     description:
-      'Launch a DeepSeek subagent asynchronously in the background and immediately return its `jobId`. Ideal for running multiple DeepSeek subagents in parallel (fan-out) and collecting their results via `dsh_job_status`.',
+      'Launch a DeepSeek subagent asynchronously in the background and immediately return its `jobId` (and worktree path/branch when `worktree: true`). Ideal for parallel fan-out: call `dsh_spawn` multiple times, then collect results in one shot via `dsh_wait`.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -781,6 +926,7 @@ const TOOLS = [
           type: 'string',
           description: 'Optional existing DSH session ID to resume.',
         },
+        ...WORKTREE_SCHEMA_PROPS,
         add_dirs: {
           type: 'array',
           items: { type: 'string' },
@@ -803,9 +949,50 @@ const TOOLS = [
     },
   },
   {
+    name: 'dsh_wait',
+    description:
+      'Wait for multiple parallel DeepSeek subagent jobs in a single call. Use `mode: "all"` (default) to wait until every listed job finishes, or `mode: "any"` to return as soon as at least one finishes (or when `wait_seconds` elapses). Automatically includes worktree change summaries for `worktree: true` jobs.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        job_ids: {
+          type: 'array',
+          items: { type: 'string' },
+          minItems: 1,
+          maxItems: 20,
+          description: 'Array of `jobId`s returned by `dsh_spawn` or `dsh_delegate`.',
+        },
+        mode: {
+          type: 'string',
+          enum: ['all', 'any'],
+          default: 'all',
+          description:
+            '"all" waits until all listed jobs reach a terminal state; "any" returns as soon as any listed job reaches a terminal state.',
+        },
+        wait_seconds: {
+          type: 'number',
+          default: DEFAULT_WAIT_SECONDS,
+          minimum: 0,
+          maximum: MAX_WAIT_SECONDS,
+          description:
+            'Max seconds to wait before returning current snapshots (default 90, max 150).',
+        },
+        include_thinking: {
+          type: 'boolean',
+          default: false,
+        },
+        include_events: {
+          type: 'boolean',
+          default: false,
+        },
+      },
+      required: ['job_ids'],
+    },
+  },
+  {
     name: 'dsh_job_status',
     description:
-      'Inspect or wait for a DeepSeek subagent job started by `dsh_spawn` or a long-running `dsh_delegate`. Pass `wait_seconds` (e.g. 60 or 120, max 150) to block until the job finishes or the wait window elapses.',
+      'Inspect or wait for a single DeepSeek subagent job started by `dsh_spawn` or a long-running `dsh_delegate`. Pass `wait_seconds` (e.g. 60 or 120, max 150) to block until the job finishes or the wait window elapses.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -834,9 +1021,56 @@ const TOOLS = [
     },
   },
   {
+    name: 'dsh_worktree_diff',
+    description:
+      'Inspect the unified Git diff (committed + uncommitted tracked edits + untracked new files) produced by a DeepSeek subagent running in an isolated `worktree: true` job, for review before merging or applying.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        job_id: {
+          type: 'string',
+          description: 'The `jobId` of a `worktree: true` subagent job.',
+        },
+        max_chars: {
+          type: 'number',
+          default: DEFAULT_DIFF_MAX_CHARS,
+          minimum: 1000,
+          maximum: MAX_DIFF_CHARS,
+          description: 'Maximum characters of unified diff text to return (default 32000, max 120000).',
+        },
+      },
+      required: ['job_id'],
+    },
+  },
+  {
+    name: 'dsh_worktree_cleanup',
+    description:
+      'Remove a finished subagent job\'s isolated Git worktree directory and optionally delete its temporary branch. Refuses if the job is still running (cancel it first).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        job_id: {
+          type: 'string',
+          description: 'The `jobId` of a finished `worktree: true` subagent job.',
+        },
+        delete_branch: {
+          type: 'boolean',
+          default: true,
+          description: 'Also delete the temporary Git branch created for this worktree (default true). Set false if you want to keep the branch for merging later.',
+        },
+        force: {
+          type: 'boolean',
+          default: true,
+          description: 'Force removal even when the worktree contains uncommitted or untracked changes (default true).',
+        },
+      },
+      required: ['job_id'],
+    },
+  },
+  {
     name: 'dsh_list_jobs',
     description:
-      'List DeepSeek subagent jobs launched during this MCP server session (both active and recently finished).',
+      'List DeepSeek subagent jobs launched during this MCP server session (active, recently finished, and any uncleaned worktrees).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -865,7 +1099,7 @@ const TOOLS = [
   {
     name: 'dsh_info',
     description:
-      'Check local DeepSeek Harness (DSH) installation health, auto-detected runtime path, version, authentication status, shell configuration, and available DeepSeek models.',
+      'Check local DeepSeek Harness (DSH) installation health, auto-detected runtime path, version, authentication status, shell configuration, active worktrees, and available DeepSeek models.',
     inputSchema: {
       type: 'object',
       properties: {},
@@ -907,8 +1141,111 @@ async function handleToolCall(name, args = {}) {
         reasoningEffort: job.reasoningEffort,
         permissionMode: job.permissionMode,
         cwd: job.cwd,
-        note: 'DeepSeek subagent launched in background. Poll or wait via `dsh_job_status`.',
+        ...(job.worktree
+          ? {
+              worktree: {
+                enabled: true,
+                path: job.worktree.worktreeRoot,
+                effectiveCwd: job.worktree.effectiveCwd,
+                branch: job.worktree.branch,
+                repoRoot: job.worktree.repoRoot,
+                baseRef: job.worktree.baseRef,
+                baseCommit: job.worktree.baseCommit,
+                parentRepoHadUncommittedChanges:
+                  job.worktree.parentRepoHadUncommittedChanges,
+              },
+            }
+          : {}),
+        note: 'DeepSeek subagent launched in background. Collect results with `dsh_wait` (for multiple jobs) or `dsh_job_status`.',
       };
+      return {
+        content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
+      };
+    }
+
+    if (name === 'dsh_wait') {
+      if (!Array.isArray(args.job_ids) || args.job_ids.length === 0) {
+        throw new Error('`job_ids` must be a non-empty array of job IDs.');
+      }
+      if (args.job_ids.length > 20) {
+        throw new Error('`job_ids` supports at most 20 jobs per call.');
+      }
+      const mode =
+        typeof args.mode === 'string' && args.mode.trim()
+          ? args.mode.trim()
+          : 'all';
+      if (!VALID_WAIT_MODES.has(mode)) {
+        throw new Error(`Invalid mode "${mode}". Allowed: all, any`);
+      }
+      const waitSeconds = parseWaitSeconds(
+        args.wait_seconds,
+        DEFAULT_WAIT_SECONDS
+      );
+
+      const seen = new Set();
+      const matchedJobs = [];
+      const unknownJobIds = [];
+      for (const rawId of args.job_ids) {
+        const id = typeof rawId === 'string' ? rawId.trim() : '';
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        const job = jobs.get(id);
+        if (job) matchedJobs.push(job);
+        else unknownJobIds.push(id);
+      }
+
+      if (matchedJobs.length === 0) {
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(
+                { error: 'None of the provided job_ids exist.', unknownJobIds },
+                null,
+                2
+              ),
+            },
+          ],
+          isError: true,
+        };
+      }
+
+      await waitForMultipleJobs(matchedJobs, { mode, waitSeconds });
+
+      const summary = {
+        total: matchedJobs.length,
+        running: 0,
+        completed: 0,
+        failed: 0,
+        cancelled: 0,
+        timedOut: 0,
+      };
+      for (const j of matchedJobs) {
+        if (j.status === 'running') summary.running += 1;
+        else if (j.status === 'completed') summary.completed += 1;
+        else if (j.status === 'failed') summary.failed += 1;
+        else if (j.status === 'cancelled') summary.cancelled += 1;
+        else if (j.status === 'timed_out') summary.timedOut += 1;
+      }
+
+      const allDone = summary.running === 0;
+      const satisfied =
+        mode === 'all' ? allDone : summary.running < matchedJobs.length;
+
+      const payload = {
+        mode,
+        satisfied,
+        allDone,
+        summary,
+        jobs: matchedJobs.map((j) =>
+          serializeJob(j, {
+            includeEvents: Boolean(args.include_events),
+            includeThinking: Boolean(args.include_thinking),
+          })
+        ),
+        ...(unknownJobIds.length > 0 ? { unknownJobIds } : {}),
+      };
+
       return {
         content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
       };
@@ -943,6 +1280,112 @@ async function handleToolCall(name, args = {}) {
       };
     }
 
+    if (name === 'dsh_worktree_diff') {
+      const jobId = typeof args.job_id === 'string' ? args.job_id.trim() : '';
+      const job = jobs.get(jobId);
+      if (!job) {
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({ error: `Unknown job_id: ${jobId}` }),
+            },
+          ],
+          isError: true,
+        };
+      }
+      if (!job.worktree) {
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                error: `Job ${jobId} was not started with \`worktree: true\`.`,
+              }),
+            },
+          ],
+          isError: true,
+        };
+      }
+      let maxChars = DEFAULT_DIFF_MAX_CHARS;
+      if (args.max_chars !== undefined) {
+        const n = Number(args.max_chars);
+        if (!Number.isFinite(n) || n < 1000 || n > MAX_DIFF_CHARS) {
+          throw new Error(
+            `max_chars must be between 1000 and ${MAX_DIFF_CHARS}.`
+          );
+        }
+        maxChars = Math.floor(n);
+      }
+      const diffPayload = getJobWorktreeDiff(job.worktree, { maxChars });
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify(
+              { jobId, jobStatus: job.status, ...diffPayload },
+              null,
+              2
+            ),
+          },
+        ],
+      };
+    }
+
+    if (name === 'dsh_worktree_cleanup') {
+      const jobId = typeof args.job_id === 'string' ? args.job_id.trim() : '';
+      const job = jobs.get(jobId);
+      if (!job) {
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({ error: `Unknown job_id: ${jobId}` }),
+            },
+          ],
+          isError: true,
+        };
+      }
+      if (!job.worktree) {
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                error: `Job ${jobId} does not have an isolated worktree.`,
+              }),
+            },
+          ],
+          isError: true,
+        };
+      }
+      if (job.status === 'running') {
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                error: `Job ${jobId} is still running. Call \`dsh_cancel_job\` before cleaning up its worktree.`,
+              }),
+            },
+          ],
+          isError: true,
+        };
+      }
+      const deleteBranch =
+        args.delete_branch === undefined ? true : Boolean(args.delete_branch);
+      const force = args.force === undefined ? true : Boolean(args.force);
+      const cleaned = cleanupJobWorktree(job.worktree, { deleteBranch, force });
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({ jobId, ...cleaned }, null, 2),
+          },
+        ],
+      };
+    }
+
     if (name === 'dsh_list_jobs') {
       const filter = typeof args.status === 'string' ? args.status : 'all';
       const list = [...jobs.values()]
@@ -957,6 +1400,15 @@ async function handleToolCall(name, args = {}) {
           cwd: j.cwd,
           durationMs: (j.endedAt ?? Date.now()) - j.startedAt,
           toolCallsCount: j.toolCalls.length,
+          ...(j.worktree
+            ? {
+                worktree: {
+                  path: j.worktree.worktreeRoot,
+                  branch: j.worktree.branch,
+                  cleanedUp: j.worktree.cleanedUp,
+                },
+              }
+            : {}),
           taskPreview: j.taskPreview,
         }));
       return {
@@ -1014,6 +1466,16 @@ async function handleToolCall(name, args = {}) {
                 jobId,
                 status: job.status,
                 sessionId: job.sessionId,
+                ...(job.worktree
+                  ? {
+                      worktree: {
+                        path: job.worktree.worktreeRoot,
+                        branch: job.worktree.branch,
+                        cleanedUp: job.worktree.cleanedUp,
+                        note: 'Worktree preserved for inspection; call `dsh_worktree_cleanup` when no longer needed.',
+                      },
+                    }
+                  : {}),
                 message: 'Subagent job cancelled.',
               },
               null,
@@ -1029,6 +1491,10 @@ async function handleToolCall(name, args = {}) {
       const runtime = detectDshRuntime({ refresh: true });
       const auth = detectAuthSources(dshHome);
       const pwshPath = detectWindowsPwsh();
+      const allJobs = [...jobs.values()];
+      const activeWorktrees = allJobs.filter(
+        (j) => j.worktree && !j.worktree.cleanedUp
+      ).length;
 
       const info = {
         server: {
@@ -1052,6 +1518,10 @@ async function handleToolCall(name, args = {}) {
               error: buildNotFoundHint(),
             },
         auth,
+        worktree: {
+          baseDir: resolveWorktreeBaseDir(),
+          activeWorktrees,
+        },
         shell:
           process.platform === 'win32'
             ? {
@@ -1083,8 +1553,7 @@ async function handleToolCall(name, args = {}) {
             notes: 'Stronger agentic coding, knowledge, and difficult reasoning.',
           },
         ],
-        activeJobs: [...jobs.values()].filter((j) => j.status === 'running')
-          .length,
+        activeJobs: allJobs.filter((j) => j.status === 'running').length,
       };
       return {
         content: [{ type: 'text', text: JSON.stringify(info, null, 2) }],
@@ -1181,6 +1650,7 @@ function cleanupAll() {
       job.status = 'cancelled';
       killProcessTree(job.child);
     }
+    // Keep finished worktrees intact so the user/parent never loses subagent edits on server exit.
     safeUnlink(job.patchPath);
   }
 }

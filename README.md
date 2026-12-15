@@ -5,8 +5,8 @@
 <h1 align="center">antigravity-deepseek-dsh</h1>
 
 <p align="center">
-  <strong>Use your local DeepSeek Harness (DSH) as a first-class subagent inside Google Antigravity.</strong><br/>
-  将本机已配置的 <strong>DeepSeek Harness (DSH)</strong> 接入 Google Antigravity，把 DeepSeek-V4.1-Flash / DeepSeek-V4-Pro 作为原生子 Agent 编排调用。
+  <strong>Use your local DeepSeek Harness (DSH) as a first-class multi-agent subagent inside Google Antigravity.</strong><br/>
+  将本机已配置的 <strong>DeepSeek Harness (DSH)</strong> 接入 Google Antigravity，把 DeepSeek-V4.1-Flash / DeepSeek-V4-Pro 作为支持并发与 Git Worktree 隔离的原生子 Agent 编排调用。
 </p>
 
 ---
@@ -16,11 +16,12 @@
 - **Zero external dependencies / 零外部依赖**：Pure Node.js (`>= 20`) MCP stdio server — clone and run with no `npm install`.
 - **Cross-platform auto-detection / 跨平台自动探测**：Automatically discovers local DSH on **Windows, macOS, and Linux** — whether installed via global CLI (`npm i -g @deepseek-ai/dsh`) or **DeepSeek Harness Desktop** (including custom install drives via Windows Registry).
 - **Reuses your existing DSH login / 原生复用本机登录态**：Works seamlessly with `~/.dsh/.credentials.yaml` (`deepseek-account`) or `DEEPSEEK_API_KEY` (`deepseek-official`) without mutating any of your existing `~/.dsh/profiles/*` configs.
-- **Sync, async & parallel fan-out / 同步、异步与并行子 Agent**：
+- **First-class Multi-Agent Concurrency / 多 Agent 并发编排（v1.1.0）**：
   - `dsh_delegate` — synchronous/hybrid delegation (defaults to 90s wait, auto-detaches into background job on long tasks so it never hits MCP 180s RPC timeouts).
-  - `dsh_spawn` + `dsh_job_status` + `dsh_list_jobs` + `dsh_cancel_job` — launch multiple DeepSeek subagents in parallel, poll live tool progress, or cancel cleanly.
-  - `dsh_info` — inspect local DSH version, auto-detected path, auth status, and models.
-- **Multi-turn session resume & KV cache reuse / 多轮续聊与 KV Cache 复用**：Pass `session_id` back to continue a subagent conversation with cached prompt prefix.
+  - `dsh_spawn` + **`dsh_wait` (`mode: "all" | "any"`)** — launch N DeepSeek subagents in parallel and collect all (or the first completed) in a single MCP call.
+  - **Isolated Git Worktrees (`worktree: true`)** + **`dsh_worktree_diff`** + **`dsh_worktree_cleanup`** — spin up a dedicated Git worktree & branch per coding subagent outside your checkout so multiple subagents can edit the same repository simultaneously with zero file conflicts, inspect full unified diffs, and clean up cleanly.
+  - `dsh_job_status` / `dsh_list_jobs` / `dsh_cancel_job` / `dsh_info` — inspect progress, active worktrees, health, auth status, and models.
+- **Multi-turn session resume & KV cache reuse / 多轮续聊与 KV Cache 复用**：Pass `session_id` back to continue a subagent conversation (including inside an existing worktree) with cached prompt prefix.
 - **Models / 支持模型**：
   - `deepseek-flash` (default) — **DeepSeek-V4.1-Flash** (1M context, native image reading via `read` tool)
   - `deepseek-v4-pro` — **DeepSeek-V4-Pro** (1M context, stronger complex reasoning & coding)
@@ -31,6 +32,7 @@
 2. **DeepSeek Harness (DSH)** installed locally via either:
    - **DeepSeek Harness Desktop** (signed into your DeepSeek account), or
    - **DSH CLI**: `npm install -g @deepseek-ai/dsh` (signed in or with `DEEPSEEK_API_KEY` set).
+3. *(Optional)* **Git** on `PATH` if using `worktree: true` concurrent coding isolation.
 
 ## Installation / 安装方式
 
@@ -60,11 +62,29 @@ Start a new Antigravity conversation (or refresh plugins/MCP servers) — the pl
 | :--- | :--- | :--- |
 | Manifest | `plugin.json` | Antigravity plugin metadata & starter prompts |
 | Logo | `assets/logo.svg` | Minimalist Gemini × DeepSeek vector emblem |
-| MCP Server | `mcp_config.json` + `scripts/dsh-mcp-server.mjs` | Exposes `deepseek-dsh_subagent` (`dsh_delegate`, `dsh_spawn`, `dsh_job_status`, `dsh_list_jobs`, `dsh_cancel_job`, `dsh_info`) |
+| MCP Server | `mcp_config.json` + `scripts/dsh-mcp-server.mjs` | Exposes 9 tools under `deepseek-dsh_subagent` (`dsh_delegate`, `dsh_spawn`, `dsh_wait`, `dsh_job_status`, `dsh_worktree_diff`, `dsh_worktree_cleanup`, `dsh_list_jobs`, `dsh_cancel_job`, `dsh_info`) |
+| Worktree Manager | `scripts/dsh-worktree.mjs` | Isolated Git worktree creation, unified diff extraction, and cleanup |
 | Auto-Detector | `scripts/dsh-detect.mjs` | Cross-platform DSH runtime, auth & shell discovery |
 | CLI Helper | `scripts/dsh-cli.mjs` | Portable CLI wrapper (`node scripts/dsh-cli.mjs --version`) |
-| Skill | `skills/deepseek-subagent/SKILL.md` | Best-practice delegation workflow for Antigravity |
+| Skill | `skills/deepseek-subagent/SKILL.md` | Multi-agent delegation, parallel fan-out & worktree workflow guide |
 | Rule | `rules/AGENTS.md` | Lean always-on prompt so Antigravity knows when to delegate |
+
+## Parallel Worktree Workflow / 并发编码工作流示例
+
+```text
+Parent Agent (Antigravity)
+  ├── dsh_spawn(cwd: repo, worktree: true, task: "Implement approach A")  -> jobA (branch dsh-wt/jobA)
+  └── dsh_spawn(cwd: repo, worktree: true, task: "Implement approach B")  -> jobB (branch dsh-wt/jobB)
+        │
+        ▼
+  dsh_wait(job_ids: [jobA, jobB], mode: "all")   // waits for both in 1 MCP call
+        │
+        ▼
+  dsh_worktree_diff(jobA) & dsh_worktree_diff(jobB)  // review exact unified diffs
+        │
+        ▼
+  Merge/apply winning branch -> dsh_worktree_cleanup(jobA) & dsh_worktree_cleanup(jobB)
+```
 
 ## Optional Environment Overrides / 可选环境变量
 
@@ -76,6 +96,7 @@ Auto-detection works out of the box for standard installations. If your DSH live
 | `DSH_EXE` | Explicit path to the DeepSeek Harness Desktop Electron executable |
 | `DSH_BIN` | Explicit path to `lib/bin.js` inside `app.asar` (auto-derived from `DSH_EXE` when omitted) |
 | `DSH_HOME` | Custom DSH config directory (defaults to `~/.dsh`) |
+| `DSH_WORKTREE_DIR` | Custom base directory for isolated Git worktrees (defaults to `${PLUGIN_DATA}/worktrees` or `os.tmpdir()/dsh-worktrees`) |
 | `DSH_DEFAULT_MODEL` | Default model ID (defaults to `deepseek-flash`) |
 | `DSH_DEFAULT_PROVIDER` | Force `deepseek-account` or `deepseek-official` (auto-detected when omitted) |
 | `DSH_DEFAULT_REASONING_EFFORT` | Default effort: `off` \| `low` \| `high` \| `max` (defaults to `high`) |
@@ -84,6 +105,7 @@ Auto-detection works out of the box for standard installations. If your DSH live
 ## Platform Notes / 平台说明
 
 - **Non-invasive overlays**: Each subagent invocation writes a short-lived temporary `--patch` YAML overlay in `os.tmpdir()` and deletes it immediately on exit, leaving your `~/.dsh/profiles/*` untouched.
+- **Safe worktree preservation**: Finished worktrees are never auto-deleted on server exit so you never lose unreviewed subagent edits; remove them explicitly with `dsh_worktree_cleanup`.
 - **Windows permission modes**: On Windows, DSH's ACL sandbox may fail when spawning `pwsh.exe` (`0xC0000142`) under `read-only` or `workspace-write`, while built-in `read`/`write`/`edit`/`glob`/`grep`/`web_search`/`web_fetch` tools work normally. Pass `permission_mode: "danger-full-access"` when a Windows subagent needs to run PowerShell commands (builds, tests, `git`).
 - **Reasoning effort tips**: `deepseek-flash` with `reasoning_effort: "high"` thinks deeply and is great for complex reviews or architecture; use `reasoning_effort: "low"` for fast, snappy iterations and targeted fixes.
 
