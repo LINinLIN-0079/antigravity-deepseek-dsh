@@ -42,7 +42,7 @@ import {
 } from './dsh-peak-guard.mjs';
 
 const SERVER_NAME = 'deepseek-dsh';
-const SERVER_VERSION = '1.2.0';
+const SERVER_VERSION = '1.2.1';
 const DEFAULT_PROTOCOL_VERSION = '2025-03-26';
 
 const DEFAULT_MODEL = process.env.DSH_DEFAULT_MODEL || 'deepseek-flash';

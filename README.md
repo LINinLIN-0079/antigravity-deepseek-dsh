@@ -70,8 +70,8 @@ Start a new Antigravity conversation (or refresh plugins/MCP servers) — the pl
 | Worktree Manager | `scripts/dsh-worktree.mjs` | Isolated Git worktree creation, unified diff extraction, and cleanup |
 | Auto-Detector | `scripts/dsh-detect.mjs` | Cross-platform DSH runtime, auth & shell discovery |
 | CLI Helper | `scripts/dsh-cli.mjs` | Portable CLI wrapper (`node scripts/dsh-cli.mjs --version`) |
-| Skill | `skills/deepseek-subagent/SKILL.md` | Multi-agent delegation, parallel fan-out & worktree workflow guide |
-| Rule | `rules/AGENTS.md` | Lean always-on prompt so Antigravity knows when to delegate |
+| Skill | `skills/deepseek-subagent/SKILL.md` | Balanced routing matrix (when to delegate vs. handle directly), parallel fan-out & worktree workflows |
+| Rule | `rules/AGENTS.md` | Lean always-on balanced proactive routing triggers & peak-hour guardrails |
 
 ## Parallel Worktree Workflow / 并发编码工作流示例
 

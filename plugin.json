@@ -2,7 +2,7 @@
   "name": "deepseek-dsh",
   "displayName": "DeepSeek Harness Subagent",
   "description": "Use local DeepSeek Harness (DSH) as a subagent powered by DeepSeek-V4.1-Flash and DeepSeek-V4-Pro, with parallel dsh_wait fan-out, isolated Git worktrees, and peak-hour pricing auto-guard.",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "logo": "assets/logo.svg",
   "author": {
     "name": "LINinLIN-0079",

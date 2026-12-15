@@ -1,14 +1,13 @@
 ---
 name: deepseek-subagent
 description: >-
-  Delegate coding, research, code review, 1M-context analysis, or parallel subtasks
-  to DeepSeek-V4.1-Flash (deepseek-flash) or DeepSeek-V4-Pro (deepseek-v4-pro)
-  running through a locally configured DeepSeek Harness (DSH) installation. Supports
-  multi-agent fan-out via `dsh_spawn` + `dsh_wait`, isolated Git worktrees via
-  `worktree: true`, and DeepSeek peak-hour pricing auto-guard via `dsh_peak_guard`.
-  Use whenever the user asks to use DeepSeek / DSH as a subagent, toggle peak-hour
-  protection, wants a second model's review, or benefits from offloading heavy or
-  parallel agentic work to DeepSeek.
+  Balanced routing guide and workflow for delegating independent coding, multi-file
+  refactors, 1M-context codebase/log analysis, second-opinion code reviews, batch
+  image inspection, or parallel worktree subtasks to DeepSeek-V4.1-Flash
+  (deepseek-flash) or DeepSeek-V4-Pro (deepseek-v4-pro) via local DeepSeek Harness
+  (DSH). Also covers toggling DeepSeek peak-hour pricing auto-guard (`dsh_peak_guard`).
+  Activate whenever the user asks for DeepSeek/DSH or when a task matches the
+  balanced delegation criteria during off-peak hours.
 ---
 
 # DeepSeek Subagent (via Local DSH)
@@ -20,6 +19,39 @@ and **DeepSeek-V4-Pro** (`deepseek-v4-pro`, stronger complex reasoning).
 
 Authentication is auto-detected from `$DSH_HOME/.credentials.yaml`
 (`deepseek-account`) or `DEEPSEEK_API_KEY` (`deepseek-official`).
+
+## When to Delegate vs. Handle Directly (Balanced Routing)
+
+Use **balanced delegation**: offload substantial, self-contained, or parallelizable
+work to DSH during off-peak hours (or whenever the user explicitly asks), while
+keeping fast edits, interactive tooling, orchestration, and final verification in
+the primary agent.
+
+### Delegate Proactively to DSH When
+- Implementing a self-contained feature, utility, web prototype, or multi-file refactor.
+- Exploring a large repository, reading lengthy docs/logs (leveraging DeepSeek's 1M context), or summarizing cross-file architecture.
+- Getting an independent second-model code review, bug hunt, security audit, or performance audit.
+- Running 2+ independent subtasks or competing implementations in parallel (`dsh_spawn` + `worktree: true` + `dsh_wait`).
+- Inspecting local images in bulk (`deepseek-flash` natively reads images via its `read` tool).
+
+### Keep in Primary Agent (Do NOT Delegate) When
+- The task is a quick 1–2 step file lookup, short answer, or small targeted edit (spawning a subprocess adds unnecessary overhead).
+- The task requires Antigravity-only tools (live browser interaction/visual QA, desktop MCP servers, IDE/user interactive prompts).
+- Requirements are still ambiguous and need quick back-and-forth clarification with the user first.
+- DeepSeek peak-hour guard is active and returns `PEAK_HOURS_BLOCKED` (fall back smoothly to handling it yourself).
+
+### Quick Routing Matrix
+
+| Task Archetype | Action / Tool | Model & Effort | Permission Mode | Primary Agent Verification |
+| :--- | :--- | :--- | :--- | :--- |
+| Tiny edit / quick lookup (<30s) | **Handle directly** | — | — | — |
+| Large repo / 1M-context sweep | `dsh_delegate` | `deepseek-flash` (`low` or `high`) | `read-only` | Spot-check cited files & line numbers |
+| Second-opinion review / audit | `dsh_delegate` or `dsh_spawn` × N + `dsh_wait` | `deepseek-flash` (`high`) or `deepseek-v4-pro` (`high`) | `read-only` | Cross-check key claims against source |
+| Targeted bug fix / quick prototype | `dsh_delegate` | `deepseek-flash` (`low`) | `workspace-write` (or `danger-full-access` on Win for `pwsh`) | Run syntax/tests; visual browser QA for UI |
+| Complex multi-file feature | `dsh_delegate` | `deepseek-flash` (`high`) | `workspace-write` / `danger-full-access` | Inspect diff, run tests/build |
+| Parallel coding / competing designs | `dsh_spawn(..., worktree: true)` × N + `dsh_wait` | `deepseek-flash` (`low`/`high`) | `workspace-write` / `danger-full-access` | `dsh_worktree_diff` → verify → merge → `dsh_worktree_cleanup` |
+| Hard algorithm / deep architecture | `dsh_delegate` | `deepseek-v4-pro` (`high`/`max`) | `read-only` or `worktree: true` | Independent logic & edge-case check |
+| Peak hour with guard ON | **Handle directly** | — | — | Do not bypass unless user explicitly asks |
 
 ## Available MCP Tools (`deepseek-dsh_subagent`)
 
