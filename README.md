@@ -21,6 +21,9 @@
   - `dsh_spawn` + **`dsh_wait` (`mode: "all" | "any"`)** — launch N DeepSeek subagents in parallel and collect all (or the first completed) in a single MCP call.
   - **Isolated Git Worktrees (`worktree: true`)** + **`dsh_worktree_diff`** + **`dsh_worktree_cleanup`** — spin up a dedicated Git worktree & branch per coding subagent outside your checkout so multiple subagents can edit the same repository simultaneously with zero file conflicts, inspect full unified diffs, and clean up cleanly.
   - `dsh_job_status` / `dsh_list_jobs` / `dsh_cancel_job` / `dsh_info` — inspect progress, active worktrees, health, auth status, and models.
+- **DeepSeek Peak-Hour Pricing Auto-Guard (`dsh_peak_guard`, v1.2.0) / 峰时自动关闭开关**：
+  - Automatically pauses `dsh_delegate` / `dsh_spawn` during DeepSeek's official **2× peak pricing windows** (Mon–Fri **09:00–12:00** & **14:00–18:00 CST** / **01:00–04:00** & **06:00–10:00 UTC**; weekends & official Chinese statutory public holidays 2026–2027 remain off-peak all day).
+  - Persistent on/off toggle switch via chat (`dsh_peak_guard`), CLI (`node scripts/dsh-peak-guard.mjs enable|disable|status`), or env (`DSH_PEAK_GUARD=true`), plus optional one-time `allow_peak: true` override and custom windows/holidays.
 - **Multi-turn session resume & KV cache reuse / 多轮续聊与 KV Cache 复用**：Pass `session_id` back to continue a subagent conversation (including inside an existing worktree) with cached prompt prefix.
 - **Models / 支持模型**：
   - `deepseek-flash` (default) — **DeepSeek-V4.1-Flash** (1M context, native image reading via `read` tool)
@@ -62,7 +65,8 @@ Start a new Antigravity conversation (or refresh plugins/MCP servers) — the pl
 | :--- | :--- | :--- |
 | Manifest | `plugin.json` | Antigravity plugin metadata & starter prompts |
 | Logo | `assets/logo.svg` | Minimalist Gemini × DeepSeek vector emblem |
-| MCP Server | `mcp_config.json` + `scripts/dsh-mcp-server.mjs` | Exposes 9 tools under `deepseek-dsh_subagent` (`dsh_delegate`, `dsh_spawn`, `dsh_wait`, `dsh_job_status`, `dsh_worktree_diff`, `dsh_worktree_cleanup`, `dsh_list_jobs`, `dsh_cancel_job`, `dsh_info`) |
+| MCP Server | `mcp_config.json` + `scripts/dsh-mcp-server.mjs` | Exposes 10 tools under `deepseek-dsh_subagent` (`dsh_delegate`, `dsh_spawn`, `dsh_wait`, `dsh_job_status`, `dsh_worktree_diff`, `dsh_worktree_cleanup`, `dsh_peak_guard`, `dsh_list_jobs`, `dsh_cancel_job`, `dsh_info`) |
+| Peak-Hour Guard | `scripts/dsh-peak-guard.mjs` | DeepSeek peak/off-peak pricing scheduler (CST + 2026–2027 CN holidays) and persistent switch |
 | Worktree Manager | `scripts/dsh-worktree.mjs` | Isolated Git worktree creation, unified diff extraction, and cleanup |
 | Auto-Detector | `scripts/dsh-detect.mjs` | Cross-platform DSH runtime, auth & shell discovery |
 | CLI Helper | `scripts/dsh-cli.mjs` | Portable CLI wrapper (`node scripts/dsh-cli.mjs --version`) |
@@ -97,6 +101,10 @@ Auto-detection works out of the box for standard installations. If your DSH live
 | `DSH_BIN` | Explicit path to `lib/bin.js` inside `app.asar` (auto-derived from `DSH_EXE` when omitted) |
 | `DSH_HOME` | Custom DSH config directory (defaults to `~/.dsh`) |
 | `DSH_WORKTREE_DIR` | Custom base directory for isolated Git worktrees (defaults to `${PLUGIN_DATA}/worktrees` or `os.tmpdir()/dsh-worktrees`) |
+| `DSH_PEAK_GUARD` | Default switch state for peak-hour auto-disable (`true` / `false`, defaults to `false`; overridden once toggled via `dsh_peak_guard`) |
+| `DSH_PEAK_WINDOWS` | Optional comma-separated custom peak windows in CST (defaults to `09:00-12:00,14:00-18:00`) |
+| `DSH_PEAK_HOLIDAYS` | Optional comma-separated extra off-peak holiday dates (`YYYY-MM-DD`, CST) |
+| `DSH_SETTINGS_FILE` | Custom path for persisted plugin settings JSON (defaults to `${PLUGIN_DATA}/settings.json`) |
 | `DSH_DEFAULT_MODEL` | Default model ID (defaults to `deepseek-flash`) |
 | `DSH_DEFAULT_PROVIDER` | Force `deepseek-account` or `deepseek-official` (auto-detected when omitted) |
 | `DSH_DEFAULT_REASONING_EFFORT` | Default effort: `off` \| `low` \| `high` \| `max` (defaults to `high`) |

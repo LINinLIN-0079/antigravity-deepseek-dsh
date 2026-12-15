@@ -3,6 +3,7 @@
  * Zero-dependency MCP (Model Context Protocol) stdio server wrapping local
  * DeepSeek Harness (DSH) as a reusable subagent runner for Antigravity.
  *
+ * v1.2.0: DeepSeek peak-hour pricing auto-guard with persistent toggle switch (`dsh_peak_guard`)
  * v1.1.0: Multi-agent concurrency upgrades:
  *   - `dsh_wait` (wait_all / wait_any across parallel subagent jobs)
  *   - Isolated Git worktrees (`worktree: true`) + `dsh_worktree_diff` + `dsh_worktree_cleanup`
@@ -34,8 +35,14 @@ import {
   resolveWorktreeBaseDir,
 } from './dsh-worktree.mjs';
 
+import {
+  buildPeakBlockedPayload,
+  evaluatePeakGuard,
+  updatePeakGuardConfig,
+} from './dsh-peak-guard.mjs';
+
 const SERVER_NAME = 'deepseek-dsh';
-const SERVER_VERSION = '1.1.0';
+const SERVER_VERSION = '1.2.0';
 const DEFAULT_PROTOCOL_VERSION = '2025-03-26';
 
 const DEFAULT_MODEL = process.env.DSH_DEFAULT_MODEL || 'deepseek-flash';
@@ -857,6 +864,12 @@ const TOOLS = [
           description:
             'Optional DSH LLM provider route. Auto-detects `deepseek-account` (local DSH login) or `deepseek-official` (`DEEPSEEK_API_KEY`) when omitted.',
         },
+        allow_peak: {
+          type: 'boolean',
+          default: false,
+          description:
+            'One-time bypass of DeepSeek peak-hour auto-guard for this call only. Default false — NEVER set true unless the user explicitly asks to override peak-hour protection.',
+        },
         wait_seconds: {
           type: 'number',
           default: DEFAULT_WAIT_SECONDS,
@@ -937,6 +950,12 @@ const TOOLS = [
         provider: {
           type: 'string',
           enum: ['deepseek-account', 'deepseek-official'],
+        },
+        allow_peak: {
+          type: 'boolean',
+          default: false,
+          description:
+            'One-time bypass of DeepSeek peak-hour auto-guard for this call only. Default false — NEVER set true unless the user explicitly asks to override peak-hour protection.',
         },
         max_duration_seconds: {
           type: 'number',
@@ -1097,9 +1116,54 @@ const TOOLS = [
     },
   },
   {
+    name: 'dsh_peak_guard',
+    description:
+      'Toggle or inspect the DeepSeek peak-hour pricing auto-guard switch. When enabled, `dsh_delegate` and `dsh_spawn` automatically pause during DeepSeek weekday peak hours (09:00–12:00 & 14:00–18:00 CST / 01:00–04:00 & 06:00–10:00 UTC, 2x off-peak pricing; weekends & Chinese statutory public holidays are always off-peak). Switch state persists across restarts in `${PLUGIN_DATA}/settings.json`.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['status', 'enable', 'disable', 'configure'],
+          default: 'status',
+          description:
+            '"status" checks switch state and current peak/off-peak period; "enable" turns peak-hour auto-disable ON; "disable" turns it OFF; "configure" customizes windows or holiday dates.',
+        },
+        windows_cst: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            'Optional custom peak windows in 24h Beijing Time (CST, UTC+8), e.g. ["09:00-12:00", "14:00-18:00"].',
+        },
+        weekends_off_peak: {
+          type: 'boolean',
+          description:
+            'Treat Saturday & Sunday (CST) as off-peak all day (default true, matching DeepSeek official pricing).',
+        },
+        include_builtin_holidays: {
+          type: 'boolean',
+          description:
+            'Include built-in 2026–2027 Chinese statutory public holidays as off-peak all day (default true).',
+        },
+        extra_holidays: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            'Optional extra off-peak holiday dates in YYYY-MM-DD (CST), e.g. ["2028-01-01"].',
+        },
+        reset: {
+          type: 'boolean',
+          default: false,
+          description:
+            'Restore official DeepSeek default peak windows and holiday settings (keeps switch on/off state unless action is enable/disable).',
+        },
+      },
+    },
+  },
+  {
     name: 'dsh_info',
     description:
-      'Check local DeepSeek Harness (DSH) installation health, auto-detected runtime path, version, authentication status, shell configuration, active worktrees, and available DeepSeek models.',
+      'Check local DeepSeek Harness (DSH) installation health, auto-detected runtime path, version, authentication status, peak-hour pricing guard status, shell configuration, active worktrees, and available DeepSeek models.',
     inputSchema: {
       type: 'object',
       properties: {},
@@ -1110,6 +1174,20 @@ const TOOLS = [
 async function handleToolCall(name, args = {}) {
   try {
     if (name === 'dsh_delegate') {
+      if (!args.allow_peak) {
+        const peakStatus = evaluatePeakGuard();
+        if (peakStatus.blockedNow) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(buildPeakBlockedPayload(peakStatus), null, 2),
+              },
+            ],
+            isError: true,
+          };
+        }
+      }
       const opts = validateTaskOptions(args);
       const waitSeconds = parseWaitSeconds(
         args.wait_seconds,
@@ -1131,6 +1209,20 @@ async function handleToolCall(name, args = {}) {
     }
 
     if (name === 'dsh_spawn') {
+      if (!args.allow_peak) {
+        const peakStatus = evaluatePeakGuard();
+        if (peakStatus.blockedNow) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(buildPeakBlockedPayload(peakStatus), null, 2),
+              },
+            ],
+            isError: true,
+          };
+        }
+      }
       const opts = validateTaskOptions(args);
       const job = startDshJob(opts);
       const payload = {
@@ -1486,11 +1578,52 @@ async function handleToolCall(name, args = {}) {
       };
     }
 
+    if (name === 'dsh_peak_guard') {
+      const action =
+        typeof args.action === 'string' && args.action.trim()
+          ? args.action.trim().toLowerCase()
+          : 'status';
+      if (!['status', 'enable', 'disable', 'configure'].includes(action)) {
+        throw new Error(
+          `Invalid action "${action}". Allowed: status, enable, disable, configure`
+        );
+      }
+
+      if (action !== 'status') {
+        const patch = {};
+        if (action === 'enable') patch.enabled = true;
+        if (action === 'disable') patch.enabled = false;
+        if (args.reset === true) patch.reset = true;
+        if (args.windows_cst !== undefined) patch.windowsCst = args.windows_cst;
+        if (args.weekends_off_peak !== undefined) {
+          patch.weekendsOffPeak = Boolean(args.weekends_off_peak);
+        }
+        if (args.include_builtin_holidays !== undefined) {
+          patch.includeBuiltinHolidays = Boolean(args.include_builtin_holidays);
+        }
+        if (args.extra_holidays !== undefined) {
+          patch.extraHolidays = args.extra_holidays;
+        }
+        updatePeakGuardConfig(patch);
+      }
+
+      const status = evaluatePeakGuard();
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({ action, ...status }, null, 2),
+          },
+        ],
+      };
+    }
+
     if (name === 'dsh_info') {
       const dshHome = resolveDshHome();
       const runtime = detectDshRuntime({ refresh: true });
       const auth = detectAuthSources(dshHome);
       const pwshPath = detectWindowsPwsh();
+      const peakGuard = evaluatePeakGuard();
       const allJobs = [...jobs.values()];
       const activeWorktrees = allJobs.filter(
         (j) => j.worktree && !j.worktree.cleanedUp
@@ -1518,6 +1651,7 @@ async function handleToolCall(name, args = {}) {
               error: buildNotFoundHint(),
             },
         auth,
+        peakGuard,
         worktree: {
           baseDir: resolveWorktreeBaseDir(),
           activeWorktrees,

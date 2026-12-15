@@ -1,8 +1,8 @@
 {
   "name": "deepseek-dsh",
   "displayName": "DeepSeek Harness Subagent",
-  "description": "Use local DeepSeek Harness (DSH) as a subagent powered by DeepSeek-V4.1-Flash and DeepSeek-V4-Pro, with parallel dsh_wait fan-out, isolated Git worktrees, and session resume.",
-  "version": "1.1.0",
+  "description": "Use local DeepSeek Harness (DSH) as a subagent powered by DeepSeek-V4.1-Flash and DeepSeek-V4-Pro, with parallel dsh_wait fan-out, isolated Git worktrees, and peak-hour pricing auto-guard.",
+  "version": "1.2.0",
   "logo": "assets/logo.svg",
   "author": {
     "name": "LINinLIN-0079",
@@ -18,7 +18,8 @@
     "subagent",
     "mcp",
     "worktree",
-    "multi-agent"
+    "multi-agent",
+    "peak-pricing"
   ],
   "suggestedPrompts": [
     "Delegate a codebase review to the DeepSeek subagent",

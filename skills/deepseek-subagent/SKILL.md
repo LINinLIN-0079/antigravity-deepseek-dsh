@@ -4,10 +4,11 @@ description: >-
   Delegate coding, research, code review, 1M-context analysis, or parallel subtasks
   to DeepSeek-V4.1-Flash (deepseek-flash) or DeepSeek-V4-Pro (deepseek-v4-pro)
   running through a locally configured DeepSeek Harness (DSH) installation. Supports
-  multi-agent fan-out via `dsh_spawn` + `dsh_wait` and isolated Git worktrees via
-  `worktree: true`. Use whenever the user asks to use DeepSeek / DSH as a subagent,
-  wants a second model's review, or benefits from offloading heavy or parallel
-  agentic work to DeepSeek.
+  multi-agent fan-out via `dsh_spawn` + `dsh_wait`, isolated Git worktrees via
+  `worktree: true`, and DeepSeek peak-hour pricing auto-guard via `dsh_peak_guard`.
+  Use whenever the user asks to use DeepSeek / DSH as a subagent, toggle peak-hour
+  protection, wants a second model's review, or benefits from offloading heavy or
+  parallel agentic work to DeepSeek.
 ---
 
 # DeepSeek Subagent (via Local DSH)
@@ -30,9 +31,10 @@ Authentication is auto-detected from `$DSH_HOME/.credentials.yaml`
 | `dsh_job_status` | Poll or wait (`wait_seconds: 0..150`) for a single `jobId` and inspect recent tool calls / progress. |
 | `dsh_worktree_diff` | Inspect the full unified Git diff (committed + uncommitted + untracked new files) of a `worktree: true` job before merging or applying. |
 | `dsh_worktree_cleanup` | Remove a finished job's isolated Git worktree and (by default) its temporary branch after you finish reviewing/merging it. |
+| `dsh_peak_guard` | Toggle (`enable` / `disable`), check (`status`), or customize (`configure`) DeepSeek peak-hour auto-disable (Mon–Fri 09:00–12:00 & 14:00–18:00 CST, 2x pricing; weekends & Chinese statutory holidays off-peak). Persists across restarts. |
 | `dsh_list_jobs` | List active, finished, and uncleaned-worktree DeepSeek subagent jobs in this session. |
 | `dsh_cancel_job` | Terminate a running DeepSeek subagent job cleanly. |
-| `dsh_info` | Check local DSH auto-detection, version, health, auth status, active worktrees, and available models. |
+| `dsh_info` | Check local DSH auto-detection, version, health, auth status, peak-hour guard status, active worktrees, and available models. |
 
 ## Choosing Model, Reasoning Effort, and Permission Mode
 
@@ -68,10 +70,14 @@ Authentication is auto-detected from `$DSH_HOME/.credentials.yaml`
 
 ## Delegation Best Practices
 
-1. **Always pass `cwd`** pointing to the target workspace/project root so DSH's file tools resolve paths cleanly.
-2. **Write a crisp, self-contained brief**: state the concrete goal, target file paths, scope boundaries, and required output format. On Windows with `read-only` or `workspace-write`, tell the subagent to use built-in `read`/`glob`/`grep`/`edit`/`write` tools rather than `pwsh`.
-3. **Reuse `session_id` for follow-ups**: pass the returned `sessionId` with the same `cwd` to keep conversation history and hit DeepSeek prompt KV cache.
-4. **Verify before trusting**: inspect diffs, run final syntax/test checks, or visually inspect UI outputs before finishing.
+1. **Respect the peak-hour pricing guard**:
+   - When the user asks to enable/disable/check peak-hour protection, call `dsh_peak_guard(action: "enable" | "disable" | "status" | "configure")`.
+   - If `dsh_delegate` or `dsh_spawn` returns `PEAK_HOURS_BLOCKED`, stop calling DSH and handle the task yourself (mentioning briefly that DeepSeek peak-hour auto-guard is active and when off-peak resumes).
+   - Never pass `allow_peak: true` or turn off `dsh_peak_guard` unless the user explicitly asks to override peak-hour protection.
+2. **Always pass `cwd`** pointing to the target workspace/project root so DSH's file tools resolve paths cleanly.
+3. **Write a crisp, self-contained brief**: state the concrete goal, target file paths, scope boundaries, and required output format. On Windows with `read-only` or `workspace-write`, tell the subagent to use built-in `read`/`glob`/`grep`/`edit`/`write` tools rather than `pwsh`.
+4. **Reuse `session_id` for follow-ups**: pass the returned `sessionId` with the same `cwd` to keep conversation history and hit DeepSeek prompt KV cache.
+5. **Verify before trusting**: inspect diffs, run final syntax/test checks, or visually inspect UI outputs before finishing.
 
 ## CLI Fallback (If MCP Server Is Not Connected)
 
